@@ -2,17 +2,28 @@
 ZAY-G - document question answering (RAG) with Streamlit and Groq.
 
 Run:
-    pip install -U streamlit groq pypdf python-docx
+    pip install -U streamlit groq pypdf python-docx requests python-dotenv
     pip install sentence-transformers      # optional: enables Semantic and Hybrid search
+    pip install ddgs                       # optional: keyless fallback for image and website search
     streamlit run rag_app.py
 
 Requires Streamlit 1.43 or newer (1.68 recommended). The plus button in the message box
 attaches documents, the microphone records a spoken question (transcribed by Groq Whisper).
 
+API keys live in a .env file next to this script (see .env.example). They are read on the
+server only and never written into the page:
+    GROQ_API_KEY                                       optional, or paste it in the app
+    PEXELS_API_KEY / UNSPLASH_ACCESS_KEY / PIXABAY_API_KEY   image search (one is enough)
+    TAVILY_API_KEY / BRAVE_API_KEY                           website search (one is enough)
+
 Pipeline:
     upload -> extract text -> chunk with overlap -> index (BM25 + optional embeddings)
     question -> optional follow-up rewrite -> retrieve top passages -> grounded prompt
     -> streamed answer with numbered citations -> evidence panel with relevance bars
+
+Media pipeline (added):
+    question -> intent check (text, images, websites or both) -> parallel image and web search
+    -> server-side validation of every image and link -> gallery and link cards in the chat
 """
 
 from __future__ import annotations
@@ -22,17 +33,32 @@ import html
 import importlib.util
 import inspect
 import io
+import ipaddress
+import json
 import math
 import os
 import re
+import socket
 import time
 import uuid
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass
-from urllib.parse import quote
+from functools import partial
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
 import numpy as np
+import requests
 import streamlit as st
+
+try:  # load API keys from a .env file next to this script (or the working directory)
+    from dotenv import load_dotenv
+
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+    load_dotenv()
+except Exception:  # python-dotenv missing or no .env: real environment variables still work
+    pass
 
 try:
     from groq import Groq
@@ -388,6 +414,669 @@ def friendly_error(exc: Exception) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Media: image search, website search, intent detection   (added)
+# --------------------------------------------------------------------------- #
+
+HTTP_TIMEOUT = 8          # seconds for a search API call
+CHECK_TIMEOUT = 5         # seconds for each image or link check
+IMAGE_COUNT = 6
+LINK_COUNT = 5
+BROWSER_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/124.0 Safari/537.36 ZAY-G/1.0")
+NEEDS_DOCS_NOTICE = "Add a document first, using the plus button or Library, then ask your question."
+NO_MEDIA = {"text": True, "images": False, "links": False, "image_query": "", "web_query": ""}
+IMAGE_SETUP_HINT = ("Image search is not set up. Add PEXELS_API_KEY, UNSPLASH_ACCESS_KEY or "
+                    "PIXABAY_API_KEY to your .env file and restart the app.")
+WEB_SETUP_HINT = ("Website search is not set up. Add TAVILY_API_KEY or BRAVE_API_KEY to your "
+                  ".env file and restart the app.")
+
+
+class SearchError(Exception):
+    """A search provider failed. The message is safe to show to the user."""
+
+
+class NeedsDocuments(Exception):
+    """A plain text question arrived while no documents are indexed."""
+
+
+def env_key(*names: str) -> str:
+    """Read an API key from the environment (.env is loaded into it) or Streamlit secrets."""
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    try:
+        for name in names:
+            value = str(st.secrets.get(name, "")).strip()
+            if value:
+                return value
+    except Exception:
+        pass
+    return ""
+
+
+def clean_text(text: str, limit: int = 0) -> str:
+    out = html.unescape(re.sub(r"<[^>]+>", "", text or ""))
+    out = re.sub(r"\s+", " ", out).strip()
+    if limit and len(out) > limit:
+        out = out[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+    return out
+
+
+def safe_url(url: str | None) -> str:
+    """Return the URL only if it is a plain http(s) address."""
+    url = (url or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme in {"http", "https"} and parsed.netloc and len(url) < 2000:
+        return url
+    return ""
+
+
+def bare_host(url: str) -> str:
+    host = urlparse(url).hostname or ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def with_utm(url: str | None) -> str:
+    """Unsplash asks for referral parameters on links back to their site."""
+    if not url:
+        return ""
+    parts = urlparse(url)
+    query = dict(parse_qsl(parts.query))
+    query.update(utm_source="zay-g", utm_medium="referral")
+    return urlunparse(parts._replace(query=urlencode(query)))
+
+
+def is_public_url(url: str) -> bool:
+    """Reject non-http addresses and hosts that resolve to private or local networks."""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+    except OSError:
+        return True  # cannot resolve here (for example behind a proxy); the HTTP check decides
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        except ValueError:
+            continue
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            return False
+    return True
+
+
+# ---- providers --------------------------------------------------------------
+
+
+def _request_json(method: str, url: str, provider: str, headers: dict | None = None, **kwargs):
+    try:
+        resp = requests.request(method, url, timeout=HTTP_TIMEOUT,
+                                headers={"User-Agent": BROWSER_UA, **(headers or {})}, **kwargs)
+    except requests.exceptions.Timeout as exc:
+        raise SearchError(f"{provider} did not respond in time") from exc
+    except requests.exceptions.RequestException as exc:
+        raise SearchError(f"could not reach {provider}") from exc
+    if resp.status_code in (401, 403):
+        raise SearchError(f"{provider} rejected its API key")
+    if resp.status_code == 429:
+        raise SearchError(f"the {provider} rate limit was reached")
+    if resp.status_code >= 400:
+        raise SearchError(f"{provider} returned an error ({resp.status_code})")
+    try:
+        return resp.json()
+    except ValueError as exc:
+        raise SearchError(f"{provider} returned an unreadable response") from exc
+
+
+def _images_pexels(query: str, n: int, key: str) -> list[dict]:
+    data = _request_json("GET", "https://api.pexels.com/v1/search", "Pexels", headers={"Authorization": key},
+                         params={"query": query, "per_page": min(n, 40)})
+    out = []
+    for p in data.get("photos") or []:
+        src = p.get("src") or {}
+        who = clean_text(p.get("photographer") or "")
+        out.append({"thumb": src.get("medium") or src.get("large"), "full": src.get("large2x") or src.get("large"),
+                    "page": p.get("url"), "caption": clean_text(p.get("alt") or "", 120),
+                    "credit": f"Photo by {who} on Pexels" if who else "Pexels", "credit_url": p.get("photographer_url"),
+                    "provider": "Pexels"})
+    return out
+
+
+def _images_unsplash(query: str, n: int, key: str) -> list[dict]:
+    data = _request_json("GET", "https://api.unsplash.com/search/photos", "Unsplash",
+                         headers={"Authorization": f"Client-ID {key}", "Accept-Version": "v1"},
+                         params={"query": query, "per_page": min(n, 30), "content_filter": "high"})
+    out = []
+    for p in data.get("results") or []:
+        urls, user = p.get("urls") or {}, p.get("user") or {}
+        who = clean_text(user.get("name") or "")
+        out.append({"thumb": urls.get("small"), "full": urls.get("regular"),
+                    "page": with_utm((p.get("links") or {}).get("html")),
+                    "caption": clean_text(p.get("alt_description") or p.get("description") or "", 120),
+                    "credit": f"Photo by {who} on Unsplash" if who else "Unsplash",
+                    "credit_url": with_utm((user.get("links") or {}).get("html")), "provider": "Unsplash"})
+    return out
+
+
+def _images_pixabay(query: str, n: int, key: str) -> list[dict]:
+    data = _request_json("GET", "https://pixabay.com/api/", "Pixabay",
+                         params={"key": key, "q": query[:100], "image_type": "photo", "safesearch": "true",
+                                 "per_page": max(3, min(n, 50))})
+    out = []
+    for h in data.get("hits") or []:
+        who = clean_text(h.get("user") or "")
+        tags = ", ".join(t.strip() for t in (h.get("tags") or "").split(",")[:3] if t.strip())
+        out.append({"thumb": h.get("webformatURL"), "full": h.get("largeImageURL") or h.get("webformatURL"),
+                    "page": h.get("pageURL"), "caption": clean_text(tags.capitalize(), 120),
+                    "credit": f"Image by {who} on Pixabay" if who else "Pixabay",
+                    "credit_url": f"https://pixabay.com/users/{who}-{h.get('user_id')}/" if who and h.get("user_id") else "",
+                    "provider": "Pixabay"})
+    return out
+
+
+def _ddgs_class():
+    for module in ("ddgs", "duckduckgo_search"):
+        try:
+            return importlib.import_module(module).DDGS
+        except Exception:
+            continue
+    return None
+
+
+def _images_ddg(query: str, n: int, key: str = "") -> list[dict]:
+    DDGS = _ddgs_class()
+    if DDGS is None:
+        raise SearchError("DuckDuckGo search is not installed")
+    try:
+        rows = list(DDGS().images(query, max_results=n, safesearch="moderate"))
+    except Exception as exc:
+        raise SearchError("DuckDuckGo image search failed") from exc
+    out = []
+    for r in rows:
+        host = bare_host(r.get("url") or "")
+        out.append({"thumb": r.get("thumbnail") or r.get("image"), "full": r.get("image"), "page": r.get("url"),
+                    "caption": clean_text(r.get("title") or "", 120), "credit": f"Source: {host}" if host else "",
+                    "credit_url": r.get("url"), "provider": "DuckDuckGo"})
+    return out
+
+
+def _web_tavily(query: str, n: int, key: str) -> list[dict]:
+    data = _request_json("POST", "https://api.tavily.com/search", "Tavily", headers={"Authorization": f"Bearer {key}"},
+                         json={"query": query, "max_results": min(n, 20), "search_depth": "basic"})
+    return [{"title": r.get("title"), "url": r.get("url"), "snippet": r.get("content")} for r in data.get("results") or []]
+
+
+def _web_brave(query: str, n: int, key: str) -> list[dict]:
+    data = _request_json("GET", "https://api.search.brave.com/res/v1/web/search", "Brave Search",
+                         headers={"X-Subscription-Token": key, "Accept": "application/json"},
+                         params={"q": query, "count": min(n, 20), "safesearch": "moderate"})
+    rows = (data.get("web") or {}).get("results") or []
+    return [{"title": r.get("title"), "url": r.get("url"), "snippet": r.get("description")} for r in rows]
+
+
+def _web_ddg(query: str, n: int, key: str = "") -> list[dict]:
+    DDGS = _ddgs_class()
+    if DDGS is None:
+        raise SearchError("DuckDuckGo search is not installed")
+    try:
+        rows = list(DDGS().text(query, max_results=n))
+    except Exception as exc:
+        raise SearchError("DuckDuckGo web search failed") from exc
+    return [{"title": r.get("title"), "url": r.get("href"), "snippet": r.get("body")} for r in rows]
+
+
+IMAGE_PROVIDERS = [("Pexels", ("PEXELS_API_KEY",), _images_pexels),
+                   ("Unsplash", ("UNSPLASH_ACCESS_KEY",), _images_unsplash),
+                   ("Pixabay", ("PIXABAY_API_KEY",), _images_pixabay)]
+WEB_PROVIDERS = [("Tavily", ("TAVILY_API_KEY",), _web_tavily),
+                 ("Brave Search", ("BRAVE_API_KEY", "BRAVE_SEARCH_API_KEY"), _web_brave)]
+
+
+def active_providers(kind: str) -> list[tuple[str, callable]]:
+    """Providers that have a key, in priority order, then the keyless fallback if installed."""
+    table = IMAGE_PROVIDERS if kind == "image" else WEB_PROVIDERS
+    found = []
+    for name, env_names, fn in table:
+        key = env_key(*env_names)
+        if key:
+            found.append((name, partial(fn, key=key)))
+    if _ddgs_class() is not None:
+        found.append(("DuckDuckGo", _images_ddg if kind == "image" else _web_ddg))
+    return found
+
+
+# ---- validation -------------------------------------------------------------
+
+
+def check_image(url: str) -> bool:
+    """True only if the URL really serves an image."""
+    if not is_public_url(url):
+        return False
+    try:
+        with requests.get(url, headers={"User-Agent": BROWSER_UA, "Accept": "image/*"}, timeout=CHECK_TIMEOUT,
+                          stream=True, allow_redirects=True) as resp:
+            if resp.status_code != 200:
+                return False
+            if not resp.headers.get("content-type", "").lower().startswith("image/"):
+                return False
+            return bool(next(resp.iter_content(1024), b""))
+    except requests.exceptions.RequestException:
+        return False
+
+
+def _is_dns_failure(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(s in text for s in ("name or service not known", "nodename nor servname", "getaddrinfo failed",
+                                   "nameresolutionerror", "temporary failure in name resolution",
+                                   "no address associated"))
+
+
+def link_is_alive(url: str) -> bool:
+    """False only for addresses that are provably dead: unknown domain, or 404 or 410 on HEAD and GET.
+
+    Sites that block scripts (403, 429, resets, timeouts) are kept, because they usually open fine in a browser.
+    """
+    if not is_public_url(url):
+        return False
+    headers = {"User-Agent": BROWSER_UA, "Accept": "text/html,*/*"}
+    for use_get in (False, True):
+        try:
+            if use_get:
+                with requests.get(url, headers=headers, timeout=CHECK_TIMEOUT, stream=True, allow_redirects=True) as resp:
+                    code = resp.status_code
+            else:
+                code = requests.head(url, headers=headers, timeout=CHECK_TIMEOUT, allow_redirects=True).status_code
+        except requests.exceptions.Timeout:
+            return True
+        except requests.exceptions.RequestException as exc:
+            return not _is_dns_failure(exc)
+        if code not in (404, 410):
+            return True
+    return False
+
+
+def run_checks(items: list[dict], key: str, check, keep_unfinished: bool = False, budget: float = CHECK_TIMEOUT + 4) -> list[dict]:
+    """Run check(item[key]) for every item in parallel and keep the ones that pass, in order."""
+    if not items:
+        return []
+    verdict = [keep_unfinished] * len(items)
+    pool = ThreadPoolExecutor(max_workers=min(8, len(items)))
+    futures = {pool.submit(check, it[key]): i for i, it in enumerate(items)}
+    try:
+        for fut in as_completed(futures, timeout=budget):
+            try:
+                verdict[futures[fut]] = bool(fut.result())
+            except Exception:
+                verdict[futures[fut]] = False
+    except FuturesTimeout:
+        pass
+    pool.shutdown(wait=False, cancel_futures=True)
+    return [it for it, ok in zip(items, verdict) if ok]
+
+
+def _dedupe(items: list[dict], key: str) -> list[dict]:
+    seen, out = set(), []
+    for it in items:
+        value = it.get(key)
+        if value and value not in seen:
+            seen.add(value)
+            out.append(it)
+    return out
+
+
+def find_images(query: str, count: int, providers: list) -> dict:
+    """Search, then keep only images that load. Returns {"items": [...], "notes": [...]}."""
+    if not providers:
+        return {"items": [], "notes": [IMAGE_SETUP_HINT]}
+    items, errors = [], []
+    for _, fn in providers:
+        try:
+            raw = fn(query, min(max(count * 2, 8), 20))
+        except SearchError as exc:
+            errors.append(str(exc))
+            continue
+        cands = []
+        for r in raw:
+            thumb = safe_url(r.get("thumb"))
+            if not thumb:
+                continue
+            full = safe_url(r.get("full"))
+            cands.append({"thumb": thumb, "full": full, "page": safe_url(r.get("page")) or full or thumb,
+                          "caption": r.get("caption") or "", "credit": r.get("credit") or "",
+                          "credit_url": safe_url(r.get("credit_url")), "provider": r.get("provider") or ""})
+        items = _dedupe(items + run_checks(_dedupe(cands, "thumb"), "thumb", check_image), "thumb")
+        if len(items) >= min(count, 3):
+            break
+    notes = []
+    if not items:
+        notes.append(f"Image search failed: {errors[0]}." if errors else f'No images were found for "{query}".')
+    return {"items": items[:count], "notes": notes}
+
+
+def find_links(query: str, count: int, providers: list) -> dict:
+    """Search, then drop dead links. Returns {"items": [...], "notes": [...]}."""
+    if not providers:
+        return {"items": [], "notes": [WEB_SETUP_HINT]}
+    items, errors = [], []
+    for name, fn in providers:
+        try:
+            raw = fn(query, min(max(count * 2, 8), 15))
+        except SearchError as exc:
+            errors.append(str(exc))
+            continue
+        cands = []
+        for r in raw:
+            url, title = safe_url(r.get("url")), clean_text(r.get("title") or "", 110)
+            if url and title:
+                cands.append({"title": title, "url": url, "snippet": clean_text(r.get("snippet") or "", 220),
+                              "domain": bare_host(url), "provider": name})
+        items = _dedupe(items + run_checks(_dedupe(cands, "url"), "url", link_is_alive, keep_unfinished=True), "url")
+        if len(items) >= min(count, 3):
+            break
+    per_host, final = Counter(), []
+    for it in items:  # at most two results from one site, so the list stays varied
+        if per_host[it["domain"]] < 2:
+            per_host[it["domain"]] += 1
+            final.append(it)
+    notes = []
+    if not final:
+        notes.append(f"Website search failed: {errors[0]}." if errors else f'No websites were found for "{query}".')
+    return {"items": final[:count], "notes": notes}
+
+
+def run_media_search(plan: dict, img_n: int, link_n: int) -> dict:
+    """Image and website searches run at the same time. Provider keys are read here, on the main thread."""
+    img_providers = active_providers("image") if plan["images"] else []
+    web_providers = active_providers("web") if plan["links"] else []
+    jobs, out = {}, {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if plan["images"]:
+            jobs["images"] = pool.submit(find_images, plan["image_query"], img_n, img_providers)
+        if plan["links"]:
+            jobs["links"] = pool.submit(find_links, plan["web_query"], link_n, web_providers)
+        for name, fut in jobs.items():
+            try:
+                out[name] = fut.result()
+            except Exception:
+                out[name] = {"items": [], "notes": ["The search service is unavailable right now. Try again in a moment."]}
+    return out
+
+
+# ---- intent detection -------------------------------------------------------
+
+VISUAL_RE = re.compile(
+    r"\b(images?|imgs?|pictures?|pics?|photos?|photographs?|photography|wallpapers?|illustrations?|"
+    r"galler(?:y|ies)|visuals?|screenshots?|infographics?)\b|\blooks? like\b", re.I)
+SHOW_RE = re.compile(r"\b(show|display|let me see|i want to see|i'd like to see|can i see)\b", re.I)
+LINKS_RE = re.compile(
+    r"\b(websites?|web ?sites?|web ?pages?|links?|urls?|resources?|tutorials?|tools?|sites?|courses?|docs|"
+    r"documentation|references?|blogs?|articles?|platforms?|apps?|youtube|github|read more|recommend(?:ed|ations?)?|"
+    r"where (?:can|do|to) (?:i )?(?:learn|find|read|get|download|practice))\b", re.I)
+EXPLAIN_RE = re.compile(
+    r"\b(ideas?|explain|explanation|why|how|what is|what are|summari[sz]e|compare|difference|steps|guide|"
+    r"overview|describe|tell me|suggest|examples?|list)\b", re.I)
+FILLER_RE = re.compile(
+    r"\b(please|show|me|us|give|find|get|display|i|want|to|see|would|like|can|you|could|some|a|an|the|of|"
+    r"pictures?|images?|photos?|pics?|photographs?|wallpapers?|illustrations?|with|and|resources?|links?|websites?)\b", re.I)
+NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+IMAGE_NOUNS = r"(?:images?|pictures?|photos?|pics?)"
+LINK_NOUNS = r"(?:websites?|sites?|links?|resources?|tutorials?|tools?|courses?)"
+
+
+def might_need_media(text: str) -> bool:
+    """Cheap pre-check. Plain document questions never reach the intent model."""
+    return bool(VISUAL_RE.search(text) or SHOW_RE.search(text) or LINKS_RE.search(text))
+
+
+def clean_query(text: str) -> str:
+    out = re.sub(r"[^\w\s'-]", " ", FILLER_RE.sub(" ", text))
+    out = re.sub(r"\s+", " ", out).strip()
+    return out if len(out) > 1 else re.sub(r"\s+", " ", text).strip()[:100]
+
+
+def requested_count(question: str, nouns: str, default: int, maximum: int) -> int:
+    words = "|".join(NUMBER_WORDS)
+    m = re.search(rf"\b(\d{{1,2}}|{words})\s+(?:[\w-]+\s+){{0,2}}?{nouns}\b", question, re.I)
+    if not m:
+        return default
+    raw = m.group(1).lower()
+    return max(1, min(maximum, NUMBER_WORDS.get(raw) or int(raw)))
+
+
+def heuristic_plan(question: str, has_index: bool) -> dict:
+    """Keyword-based fallback used when the intent model is unavailable."""
+    links = bool(LINKS_RE.search(question))
+    bare_show = bool(SHOW_RE.search(question)) and not has_index and not links
+    images = bool(VISUAL_RE.search(question)) or bare_show
+    if not (images or links):
+        return dict(NO_MEDIA)
+    return {"text": bool(EXPLAIN_RE.search(question)), "images": images, "links": links,
+            "image_query": clean_query(question) if images else "",
+            "web_query": question.strip()[:140] if links else ""}
+
+
+PLANNER_PROMPT = (
+    "You route messages for a chat assistant. Decide what the user's latest message needs and reply with one "
+    "JSON object only.\n"
+    '{"text": bool, "images": bool, "links": bool, "image_query": string, "web_query": string}\n'
+    "- images: true only if the user wants to see pictures or photos, for example 'show me a dog', 'cat images', "
+    "'pictures of nature', 'show me a Golden Retriever'.\n"
+    "- links: true only if the user wants websites, tutorials, tools, courses, documentation or other resources "
+    "to visit, for example 'best Python learning websites'.\n"
+    "- text: true if a written answer, explanation or list of ideas is also wanted. false if the user only wants "
+    "pictures and/or links.\n"
+    "- image_query: 2 to 6 words to search for pictures. Empty if images is false.\n"
+    "- web_query: a concise web search query. Empty if links is false.\n"
+    "- Use the conversation to resolve words like 'it' or 'more', so each query stands alone.\n"
+    "- A normal question, or a question about the user's own uploaded documents, has images false and links false.\n"
+    "Examples:\n"
+    'Show me a Golden Retriever -> {"text": false, "images": true, "links": false, "image_query": "golden retriever", "web_query": ""}\n'
+    'Best Python learning websites -> {"text": false, "images": false, "links": true, "image_query": "", "web_query": "best websites to learn Python"}\n'
+    'Show me AI project ideas with images and resources -> {"text": true, "images": true, "links": true, "image_query": "AI project", "web_query": "AI project ideas for beginners"}\n'
+    'What is retrieval augmented generation? -> {"text": true, "images": false, "links": false, "image_query": "", "web_query": ""}'
+)
+
+
+def _as_bool(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "yes", "1"}
+    return bool(value)
+
+
+def _llm_plan(client, question: str, history: list[dict], has_index: bool) -> dict | None:
+    transcript = "\n".join(f"{m['role'].capitalize()}: {m['content'][:300]}" for m in history[-4:]) or "(none)"
+    user = (f"Documents indexed: {'yes' if has_index else 'no'}\n\nConversation so far:\n{transcript}\n\n"
+            f"Latest message: {question}\n\nJSON:")
+    resp = client.chat.completions.create(
+        model=REWRITE_MODEL, temperature=0, max_tokens=160, response_format={"type": "json_object"},
+        messages=[{"role": "system", "content": PLANNER_PROMPT}, {"role": "user", "content": user}],
+    )
+    raw = resp.choices[0].message.content or ""
+    match = re.search(r"\{.*\}", raw, re.S)
+    if not match:
+        return None
+    data = json.loads(match.group(0))
+    return {"text": _as_bool(data.get("text", True)), "images": _as_bool(data.get("images")),
+            "links": _as_bool(data.get("links")), "image_query": clean_text(str(data.get("image_query") or ""), 120),
+            "web_query": clean_text(str(data.get("web_query") or ""), 140)}
+
+
+def plan_request(client, question: str, history: list[dict], has_index: bool) -> dict:
+    """Decide whether the message needs text, images, websites or a mix."""
+    if not might_need_media(question):
+        return dict(NO_MEDIA)
+    try:
+        plan = _llm_plan(client, question, history, has_index)
+    except Exception:
+        plan = None
+    if plan is None or (not has_index and not plan["images"] and not plan["links"]):
+        plan = heuristic_plan(question, has_index)  # no documents means a text-only reading cannot be answered anyway
+    if plan["images"] and not plan["image_query"]:
+        plan["image_query"] = clean_query(question)
+    if plan["links"] and not plan["web_query"]:
+        plan["web_query"] = question.strip()[:140]
+    if not plan["images"] and not plan["links"]:
+        plan["text"] = True
+    return plan
+
+
+# ---- answering --------------------------------------------------------------
+
+MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+BARE_URL_RE = re.compile(r"https?://[^\s<>)\]]+")
+
+
+def strip_unverified_urls(text: str, allowed: set[str]) -> str:
+    """The model never gets to publish a link: only URLs that came from a verified search result stay."""
+    text = MD_LINK_RE.sub(lambda m: m.group(0) if m.group(2) in allowed else m.group(1), text)
+    return BARE_URL_RE.sub(lambda m: m.group(0) if m.group(0) in allowed else "", text)
+
+
+def build_media_messages(question: str, images: list[dict], links: list[dict], history: list[dict]) -> list[dict]:
+    shown = []
+    if images:
+        shown.append("a gallery of images")
+    if links:
+        shown.append("a list of website cards")
+    rules = (
+        "You are the assistant inside a chat app. The app itself displays "
+        + (" and ".join(shown) or "nothing extra")
+        + " directly below your reply. Write a clear, helpful answer to the user's request in short paragraphs or "
+        "bullet points. Do not write URLs, markdown links or citation numbers, and do not describe particular "
+        "pictures you cannot see. You may say 'the images below' or 'the websites below' when they are shown. "
+        "Do not invent facts about websites; treat the notes as background only."
+    )
+    notes = "\n".join(f"- {l['title']} ({l['domain']}): {l['snippet']}" for l in links[:6] if l.get("snippet"))
+    user = question + (f"\n\nBackground from web search (do not quote URLs):\n{notes}" if notes else "")
+    return [{"role": "system", "content": rules}, *history, {"role": "user", "content": user}]
+
+
+def lead_in(images: list[dict], links: list[dict], plan: dict, topic: str) -> str:
+    bits = []
+    if images:
+        bits.append(f"{len(images)} image{'s' if len(images) != 1 else ''}")
+    if links:
+        bits.append(f"{len(links)} website{'s' if len(links) != 1 else ''}")
+    if bits:
+        return f'Showing {" and ".join(bits)} for "{topic}".'
+    what = "images" if plan["images"] and not plan["links"] else "websites" if plan["links"] and not plan["images"] else "images or websites"
+    return f'I could not find {what} for "{topic}".'
+
+
+def media_answer(client, question: str, plan: dict, history: list[dict], model: str) -> dict:
+    """Search, validate, optionally write an explanation, and render. Returns the message to store."""
+    c = cfg()
+    want_img, want_links = plan["images"], plan["links"]
+    img_n = requested_count(question, IMAGE_NOUNS, IMAGE_COUNT, 12)
+    link_n = requested_count(question, LINK_NOUNS, LINK_COUNT, 10)
+    what = "images" if want_img and not want_links else "websites" if want_links and not want_img else "images and websites"
+    topic = (plan["image_query"] if want_img else plan["web_query"]) or question.strip()[:60]
+
+    t0 = time.perf_counter()
+    with st.status(f"Searching for {what}", expanded=False) as status:
+        found = run_media_search(plan, img_n, link_n)
+        images = found.get("images", {}).get("items", [])
+        links = found.get("links", {}).get("items", [])
+        bits = []
+        if want_img:
+            bits.append(f"{len(images)} image{'s' if len(images) != 1 else ''}")
+        if want_links:
+            bits.append(f"{len(links)} website{'s' if len(links) != 1 else ''}")
+        status.update(label="Found " + " and ".join(bits), state="complete")
+    search_s = time.perf_counter() - t0
+    notes = [n for key in ("images", "links") for n in found.get(key, {}).get("notes", [])]
+
+    slot = st.empty()
+    text, gen_s = "", None
+    if plan["text"]:
+        allowed = {l["url"] for l in links}
+        t1 = time.perf_counter()
+        try:
+            for piece in stream_answer(client, model, build_media_messages(question, images, links, history),
+                                       c["temperature"], c["max_tokens"]):
+                text += piece
+                slot.markdown(render_answer(strip_unverified_urls(text, allowed), 0) + " ▍", unsafe_allow_html=True)
+            text = strip_unverified_urls(text, allowed).strip()
+            gen_s = time.perf_counter() - t1
+        except Exception as exc:  # keep the pictures and links even if the written part fails
+            notes.append(friendly_error(exc))
+            text = ""
+    if not text:
+        text = lead_in(images, links, plan, topic)
+        if not images and not links:  # the lead-in already says nothing was found
+            notes = [n for n in notes if not n.startswith("No ")]
+    slot.markdown(render_answer(text, 0), unsafe_allow_html=True)
+
+    meta = {"search_s": search_s, "gen_s": gen_s, "model": model if gen_s is not None else REWRITE_MODEL,
+            "query": topic, "rewritten": False}
+    msg = {"role": "assistant", "content": text, "sources": [], "query": topic, "meta": meta,
+           "images": images, "links": links, "media_notes": notes}
+    show_supporting(msg)
+    return msg
+
+
+# ---- rendering --------------------------------------------------------------
+
+
+def _attr(value: str) -> str:
+    return html.escape(value or "", quote=True)
+
+
+def gallery_html(images: list[dict]) -> str:
+    figures = []
+    for im in images:
+        cap = html.escape(im.get("caption") or "Image")
+        href = _attr(im.get("page") or im.get("full") or im["thumb"])
+        credit = ""
+        if im.get("credit"):
+            label = html.escape(im["credit"])
+            if im.get("credit_url"):
+                credit = f'<a class="g-src" href="{_attr(im["credit_url"])}" target="_blank" rel="noopener noreferrer">{label}</a>'
+            else:
+                credit = f'<span class="g-src">{label}</span>'
+        figures.append(
+            f'<figure class="g-item"><a class="g-img" href="{href}" target="_blank" rel="noopener noreferrer" '
+            f'aria-label="Open {cap} in a new tab"><img src="{_attr(im["thumb"])}" alt="{cap}" loading="lazy" '
+            f'decoding="async" referrerpolicy="no-referrer"></a>'
+            f'<figcaption><span class="g-cap">{cap}</span>{credit}</figcaption></figure>'
+        )
+    return f'<div class="media-block"><div class="media-h">Images</div><div class="gallery">{"".join(figures)}</div></div>'
+
+
+def display_url(url: str) -> str:
+    p = urlparse(url)
+    shown = bare_host(url) + (p.path.rstrip("/") if p.path not in ("", "/") else "")
+    return shown if len(shown) <= 60 else shown[:57] + "..."
+
+
+def links_html(links: list[dict]) -> str:
+    cards = []
+    for l in links:
+        desc = f'<span class="lc-desc">{html.escape(l["snippet"])}</span>' if l.get("snippet") else ""
+        badge = html.escape((l.get("domain") or "W")[:1].upper())
+        cards.append(
+            f'<a class="lc" href="{_attr(l["url"])}" target="_blank" rel="noopener noreferrer">'
+            f'<span class="lc-badge" aria-hidden="true">{badge}</span><span class="lc-body">'
+            f'<span class="lc-title">{html.escape(l["title"])}</span>{desc}'
+            f'<span class="lc-url">{html.escape(display_url(l["url"]))}</span></span></a>'
+        )
+    return f'<div class="media-block"><div class="media-h">Websites</div>{"".join(cards)}</div>'
+
+
+def render_media(msg: dict) -> None:
+    parts = []
+    if msg.get("images"):
+        parts.append(gallery_html(msg["images"]))
+    if msg.get("links"):
+        parts.append(links_html(msg["links"]))
+    for note in msg.get("media_notes", []):
+        parts.append(f'<div class="media-note">{html.escape(note)}</div>')
+    if parts:
+        st.markdown("".join(parts), unsafe_allow_html=True)
+
+
+# --------------------------------------------------------------------------- #
 # Rendering helpers
 # --------------------------------------------------------------------------- #
 
@@ -444,6 +1133,7 @@ def render_message(msg: dict) -> None:
 
 
 def show_supporting(msg: dict) -> None:
+    render_media(msg)
     sources = msg.get("sources", [])
     if sources:
         with st.expander(f"Evidence ({len(sources)} passages)"):
@@ -473,6 +1163,10 @@ def export_markdown(conversations: list[dict]) -> str:
                 for i, s in enumerate(m.get("sources", []), start=1):
                     loc = f", {s['loc']}" if s["loc"] else ""
                     lines.append(f"- [{i}] {s['source']}{loc}")
+                for im in m.get("images", []):
+                    lines.append(f"- Image: {im.get('caption') or 'Image'} ({im.get('credit') or im.get('provider') or 'source'}): {im.get('page') or im['thumb']}")
+                for lk in m.get("links", []):
+                    lines.append(f"- [{lk['title']}]({lk['url']}) {lk.get('snippet', '')}".rstrip())
                 lines.append("")
     return "\n".join(lines)
 
@@ -587,6 +1281,9 @@ CSS = """
 html, body, .stApp, .stApp p, .stApp li, .stApp label, .stApp input, .stApp textarea, .stApp button, .stApp span {
   font-family: 'Plus Jakarta Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
 }
+.stApp [data-testid="stIconMaterial"], .stApp [class*="material-icons"], .stApp [class*="material-symbols"] {
+  font-family: 'Material Symbols Rounded', 'Material Symbols Outlined' !important;
+}
 .stApp { color: var(--ink); background: linear-gradient(155deg, #9ACBF2 0%, #B7C6F5 48%, #CDB4F1 100%); }
 .stApp p, .stApp li { color: inherit; }
 [data-testid="stToolbar"], [data-testid="stDecoration"], #MainMenu, footer { display: none !important; }
@@ -641,7 +1338,8 @@ section[data-testid="stSidebar"] > div:first-child {
   display: flex; align-items: center; justify-content: flex-start; gap: 12px; padding: 0 16px; box-shadow: none;
   font-weight: 500; transition: background .15s ease;
 }
-[class*="st-key-nav_"] button p { font-size: .93rem; margin: 0; }
+[class*="st-key-nav_"] button > div, [class*="st-key-hist_"] button > div, [class*="st-key-chip_"] button > div { justify-content: flex-start !important; width: auto; }
+[class*="st-key-nav_"] button p { font-size: .93rem; margin: 0; text-align: left; }
 [class*="st-key-nav_"] button:hover { background: var(--pill-hover); color: var(--ink); border: 0; }
 [class*="st-key-nav_"] button::before { content: ""; width: 20px; height: 20px; flex: none; background-position: center; background-size: contain; background-repeat: no-repeat; }
 [class*="st-key-nav_"][class*="_on"] button { background: #D2D7F8; box-shadow: inset 0 0 0 1.5px rgba(91,103,242,.4); font-weight: 600; }
@@ -670,11 +1368,12 @@ section[data-testid="stSidebar"] > div:first-child {
 
 /* ---------- Top bar ---------- */
 .st-key-topbar { margin-bottom: .4rem; }
-.st-key-model_pick [data-baseweb="select"] > div {
-  height: 42px; border-radius: 999px; border: 0; background: rgba(255,255,255,.66); box-shadow: 0 1px 0 rgba(255,255,255,.8) inset, 0 4px 14px rgba(110,120,190,.14);
+.st-key-model_pick [data-baseweb="select"], .st-key-model_pick [data-baseweb="select"] > div {
+  height: 42px; min-height: 42px; border-radius: 999px; border: 0; background: rgba(255,255,255,.66); box-shadow: 0 1px 0 rgba(255,255,255,.8) inset, 0 4px 14px rgba(110,120,190,.14);
   padding-left: 38px; background-image: __ICON_SPARKLE__; background-repeat: no-repeat; background-position: 14px center; background-size: 16px;
 }
-.st-key-model_pick [data-baseweb="select"] div { font-weight: 600; font-size: .86rem; color: var(--ink); }
+.st-key-model_pick [data-baseweb="select"] > div { overflow: hidden; }
+.st-key-model_pick [data-baseweb="select"] div { background-color: transparent; font-weight: 600; font-size: .86rem; color: var(--ink); }
 .st-key-share_btn { display: flex; justify-content: flex-end; }
 .st-key-share_btn button {
   height: 40px; border-radius: 999px; border: 0; background: rgba(255,255,255,.66); padding: 0 18px;
@@ -689,6 +1388,7 @@ section[data-testid="stSidebar"] > div:first-child {
 .mascot-svg { width: 190px; height: auto; animation: bob 5.5s ease-in-out infinite; filter: drop-shadow(0 18px 20px rgba(86,72,226,.22)); }
 @keyframes bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-9px); } }
 .hero-title { text-align: center; font-size: 2rem; font-weight: 600; letter-spacing: -0.015em; margin: .9rem 0 1.5rem 0; color: #1F2340; }
+.hero-note.warn { color: var(--warn); }
 .hero-note { text-align: center; color: var(--muted); font-size: .9rem; margin-top: .9rem; }
 .st-key-landing_input { max-width: 620px; margin: 0 auto; }
 .st-key-chips { max-width: 760px; margin: 1.05rem auto 0 auto; }
@@ -704,7 +1404,7 @@ section[data-testid="stSidebar"] > div:first-child {
 .st-key-chip_1 button::before { background-image: __CHIP_1__; }
 .st-key-chip_2 button::before { background-image: __CHIP_2__; }
 .st-key-chip_3 button::before { background-image: __CHIP_3__; }
-.st-key-open_lib { display: flex; justify-content: center; margin-top: .6rem; }
+.st-key-open_lib { margin-top: .4rem; }
 .st-key-open_lib button { border-radius: 999px; border: 1px solid var(--line); background: rgba(255,255,255,.7); font-weight: 600; font-size: .85rem; }
 
 /* ---------- Message box (real Streamlit chat input styled as the pill) ---------- */
@@ -808,7 +1508,32 @@ section[data-testid="stSidebar"] > div:first-child {
 [data-testid="stExpander"] { border-radius: 14px; }
 :focus-visible { outline: 2px solid var(--primary) !important; outline-offset: 2px; }
 
+/* ---------- Media: image gallery, website cards, notes ---------- */
+[data-testid="stChatMessageContent"]:has(.media-block), [data-testid="stChatMessageContent"]:has(.media-note) { width: min(100%, 720px); max-width: 100%; }
+.media-block { margin-top: .8rem; }
+.media-h { font-weight: 700; font-size: .86rem; margin-bottom: .5rem; color: var(--ink); }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: .65rem; }
+.g-item { margin: 0; border: 1px solid var(--line); border-radius: 14px; background: #FBFBFF; overflow: hidden; display: flex; flex-direction: column; }
+.g-img { display: block; aspect-ratio: 4 / 3; overflow: hidden; background: linear-gradient(135deg, #E3E6FA, #D6DAF7); }
+.g-img img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .25s ease; color: var(--muted); font-size: .78rem; }
+.g-img:hover img { transform: scale(1.04); }
+.g-item figcaption { padding: .5rem .65rem .6rem; display: flex; flex-direction: column; gap: .15rem; }
+.g-cap { font-size: .8rem; font-weight: 600; line-height: 1.35; color: var(--ink); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.g-src { font-size: .72rem; color: var(--muted); text-decoration: none; line-height: 1.3; }
+a.g-src:hover { color: var(--primary); }
+.lc { display: flex; gap: .75rem; align-items: flex-start; padding: .7rem .8rem; margin-top: .5rem; border: 1px solid var(--line); border-radius: 14px; background: #FBFBFF; text-decoration: none; color: inherit; transition: border-color .15s ease, background .15s ease; }
+.lc:hover { border-color: rgba(91,103,242,.55); background: #fff; }
+.lc-badge { flex: none; width: 34px; height: 34px; border-radius: 10px; background: var(--pill); color: var(--primary-dark); display: grid; place-items: center; font-weight: 700; font-size: .9rem; }
+.lc-body { display: flex; flex-direction: column; gap: .15rem; min-width: 0; }
+.lc-title { font-weight: 600; font-size: .9rem; color: var(--primary-dark); line-height: 1.35; }
+[data-testid="stMarkdownContainer"] a.lc, [data-testid="stMarkdownContainer"] a.lc *, [data-testid="stMarkdownContainer"] a.g-src, [data-testid="stMarkdownContainer"] a.g-img { text-decoration: none; }
+[data-testid="stMarkdownContainer"] a.lc:hover .lc-title, [data-testid="stMarkdownContainer"] a.g-src:hover { text-decoration: underline; }
+.lc-desc { font-size: .83rem; color: #3E4366; line-height: 1.5; }
+.lc-url { font-size: .74rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.media-note { margin-top: .6rem; font-size: .83rem; color: var(--warn); line-height: 1.5; }
+
 @media (max-width: 760px) {
+  .gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   [data-testid="stMain"] { margin: 8px; border-left: 3px solid rgba(255,255,255,.92); border-radius: 22px; height: calc(100vh - 16px); }
   [data-testid="stMainBlockContainer"] { padding: .8rem 1rem 7rem 1rem; }
   [data-testid="stBottomBlockContainer"] { padding: 0 1rem 1rem 1rem; }
@@ -941,6 +1666,10 @@ def open_conversation(cid: str) -> None:
 
 
 def ask(text: str) -> None:
+    if st.session_state.index is None and not might_need_media(text):
+        st.session_state.notice = NEEDS_DOCS_NOTICE
+        return
+    st.session_state.notice = ""
     st.session_state.pending = text
     st.session_state.view = "chat"
 
@@ -1083,23 +1812,34 @@ def landing(ready: bool) -> None:
     with st.container(key="landing_input"):
         placeholder = "Chat here.." if ready else "Chat here.. (use + to add documents)"
         text, files, audio = get_input(placeholder, "ci_landing")
-    if not ready:
+    with st.container(key="chips"):
+        cols = st.columns(len(SUGGESTIONS))
+        for i, (col, (label, prompt)) in enumerate(zip(cols, SUGGESTIONS)):
+            col.button(label, key=f"chip_{i}", on_click=ask, args=(prompt,), use_container_width=True)
+    if st.session_state.notice:
+        st.markdown(f'<div class="hero-note warn">{html.escape(st.session_state.notice)}</div>', unsafe_allow_html=True)
+    elif not ready:
         st.markdown('<div class="hero-note">Add documents with the plus button or in Library, then ask a question.</div>', unsafe_allow_html=True)
-        st.button("Open Library", key="open_lib", on_click=go, args=("library",))
-    else:
-        with st.container(key="chips"):
-            cols = st.columns(len(SUGGESTIONS))
-            for i, (col, (label, prompt)) in enumerate(zip(cols, SUGGESTIONS)):
-                col.button(label, key=f"chip_{i}", on_click=ask, args=(prompt,), use_container_width=True)
+    if not ready:
+        _, mid, _ = st.columns([1.2, 1, 1.2])
+        mid.button("Open Library", key="open_lib", on_click=go, args=("library",), use_container_width=True)
+    show_flash()
     question = handle_input(text, files, audio)
     if question:
-        if st.session_state.index is None:
+        if st.session_state.index is None and not might_need_media(question):
             st.warning("Add at least one document first, using the plus button or Library.")
         else:
             ask(question)
             st.rerun()
     elif files:
         st.rerun()
+
+
+def show_flash() -> None:
+    """Show an error left by the last answer. It has to outlive the rerun that follows an answer."""
+    err = st.session_state.pop("chat_error", "")
+    if err:
+        st.error(err)
 
 
 def chat_view(ready: bool) -> None:
@@ -1117,9 +1857,13 @@ def chat_view(ready: bool) -> None:
             render_message(m)
         live = st.container()
 
+    show_flash()
+    if st.session_state.notice:
+        st.warning(st.session_state.notice)
+        st.session_state.notice = ""
     text, files, audio = get_input("Chat here..", "ci_chat")
     question = handle_input(text, files, audio)
-    if question and st.session_state.index is None:
+    if question and st.session_state.index is None and not might_need_media(question):
         st.warning("Add at least one document first, using the plus button or Library.")
         question = ""
     if question and not pending:
@@ -1154,6 +1898,13 @@ def answer(question: str) -> None:
     with st.chat_message("assistant"):
         try:
             client = get_client(api_key)
+            has_index = st.session_state.index is not None
+            plan = plan_request(client, question, history, has_index)
+            if plan["images"] or plan["links"]:
+                messages.append(media_answer(client, question, plan, history, model))
+                return
+            if not has_index:
+                raise NeedsDocuments()
             t0 = time.perf_counter()
             with st.status("Searching documents", expanded=False) as status:
                 query = condense_question(client, question, history) if c["rewrite"] else question
@@ -1184,11 +1935,16 @@ def answer(question: str) -> None:
                 msg = {"role": "assistant", "content": text, "sources": sources, "query": query, "meta": meta}
             show_supporting(msg)
             messages.append(msg)
+        except NeedsDocuments:
+            messages.pop()
+            if not messages:
+                conv()["title"] = "New chat"
+            st.session_state.notice = NEEDS_DOCS_NOTICE
         except Exception as exc:
             messages.pop()  # drop the unanswered question so it can be retried
             if not messages:
                 conv()["title"] = "New chat"
-            st.error(friendly_error(exc))
+            st.session_state.chat_error = friendly_error(exc)  # shown after the rerun that follows an answer
 
 
 def library_view() -> None:
